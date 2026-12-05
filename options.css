@@ -37,15 +37,10 @@ body {
 }
 
 .logo-icon {
-  font-size: 36px;
-  width: 56px;
-  height: 56px;
-  border-radius: 12px;
-  background: rgba(59, 130, 246, 0.15);
-  border: 1px solid rgba(59, 130, 246, 0.3);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width: 52px;
+  height: 52px;
+  display: block;
+  flex-shrink: 0;
 }
 
 h1 {

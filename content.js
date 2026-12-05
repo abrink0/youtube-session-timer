@@ -367,6 +367,12 @@
         from { opacity: 0; transform: scale(0.96); }
         to { opacity: 1; transform: scale(1); }
       }
+      .session-icon {
+        width: 68px;
+        height: 68px;
+        margin: 0 auto 20px;
+        display: block;
+      }
       .icon-circle {
         width: 68px;
         height: 68px;
@@ -376,11 +382,6 @@
         align-items: center;
         justify-content: center;
         font-size: 32px;
-      }
-      .icon-idle {
-        background: rgba(59, 130, 246, 0.15);
-        color: #60a5fa;
-        border: 1px solid rgba(59, 130, 246, 0.3);
       }
       .icon-cooldown {
         background: rgba(239, 68, 68, 0.15);
@@ -522,11 +523,16 @@
     }
     pauseMedia();
 
+    const iconUrl =
+      typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function'
+        ? chrome.runtime.getURL('icons/icon.svg')
+        : '';
+
     shadowRoot.innerHTML = `
       <style>${getOverlayStyles()}</style>
       <div class="backdrop">
         <div class="card">
-          <div class="icon-circle icon-idle">⏱</div>
+          <img src="${iconUrl}" alt="YouTube Session Timer" class="session-icon" />
           <h2>Set Session Duration</h2>
           <p class="subtitle">YouTube is paused. Choose how many minutes you want to spend in this session.</p>
           
