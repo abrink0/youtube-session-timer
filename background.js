@@ -160,7 +160,7 @@ const isYouTubeActiveAndFocused = isUserEngagedWithYouTube;
 /**
  * Update the extension toolbar action badge (FR-2.4).
  */
-async function updateBadge(stateData) {
+async function updateBadge(stateData, isFocusedOverride) {
   if (!chrome.action || !chrome.action.setBadgeText) return;
 
   const data = stateData || await getStoredState();
@@ -183,7 +183,9 @@ async function updateBadge(stateData) {
 
   if (state === 'ACTIVE') {
     const remainingSec = data.remainingTime || 0;
-    const isFocused = await isYouTubeActiveAndFocused();
+    const isFocused = typeof isFocusedOverride === 'boolean'
+      ? isFocusedOverride
+      : await isYouTubeActiveAndFocused();
     const text = remainingSec >= 60 ? `${Math.ceil(remainingSec / 60)}m` : `${remainingSec}s`;
     await chrome.action.setBadgeText({ text });
     // Blue when active & counting down on YouTube; Gray when paused
@@ -229,8 +231,8 @@ async function ensureInactivityAlarm(stateData) {
  * Evaluate if an ACTIVE session has been unaccessed longer than the cooldown duration.
  * If so, reset the state machine from ACTIVE to IDLE.
  */
-async function checkInactivityStatus(now = Date.now()) {
-  const current = await getStoredState();
+async function checkInactivityStatus(now = Date.now(), stateData = null) {
+  const current = stateData || await getStoredState();
   if (current.state !== 'ACTIVE') {
     return false;
   }
@@ -253,8 +255,8 @@ async function checkInactivityStatus(now = Date.now()) {
 /**
  * Evaluate if current cooldown has expired.
  */
-async function checkCooldownStatus() {
-  const current = await getStoredState();
+async function checkCooldownStatus(stateData = null) {
+  const current = stateData || await getStoredState();
   if (current.state === 'COOLDOWN') {
     const now = Date.now();
     if (current.cooldownEndTime && now >= current.cooldownEndTime) {
@@ -475,7 +477,7 @@ function startCountdownTimer() {
 
     // FR-2.1: Count down ONLY when engaged with YouTube (visible active tab or playing audio)
     const isFocused = await isYouTubeActiveAndFocused();
-    await updateBadge(current);
+    await updateBadge(current, isFocused);
 
     if (!isFocused) {
       // Automatic pause (FR-2.2): ensure inactivity alarm is scheduled for cooldown expiry
@@ -746,7 +748,7 @@ async function onFocusOrTabChanged() {
     } else {
       await ensureInactivityAlarm(current);
     }
-    await updateBadge(current);
+    await updateBadge(current, engaged);
   } else if (current.state === 'COOLDOWN') {
     await updateBadge(current);
     await ensureCooldownBadgeUpdates(current);
@@ -848,14 +850,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'GET_STATE') {
     (async () => {
-      await checkCooldownStatus();
-      await checkInactivityStatus();
-      const state = await getStoredState();
+      let state = await getStoredState();
+      if (state.state === 'COOLDOWN') {
+        if (await checkCooldownStatus(state)) {
+          state = await getStoredState();
+        }
+      } else if (state.state === 'ACTIVE') {
+        if (await checkInactivityStatus(Date.now(), state)) {
+          state = await getStoredState();
+        }
+      }
+      sendResponse({ success: true, ...state });
       if (state.state === 'COOLDOWN') {
         await updateBadge(state);
         await ensureCooldownBadgeUpdates(state);
       }
-      sendResponse({ success: true, ...state });
     })();
     return true; // Keep message channel open for async response
   }

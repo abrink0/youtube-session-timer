@@ -877,6 +877,17 @@ describe('Toolbar Popup & End Session Action', () => {
     assert.strictEqual(cooldownEls.endSessionBtn.hidden, true);
   });
 
+  it('resets expired COOLDOWN to IDLE on GET_STATE', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToCooldown();
+    await chrome.storage.local.set({ cooldownEndTime: Date.now() - 1000 });
+
+    const res = await sendMessage({ type: 'GET_STATE' });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.state, 'IDLE');
+    assert.strictEqual(res.cooldownEndTime, null);
+  });
+
   it('opens the options page and closes the popup when Options is clicked', () => {
     const origOpenOptionsPage = chrome.runtime.openOptionsPage;
     const origClose = global.window.close;
