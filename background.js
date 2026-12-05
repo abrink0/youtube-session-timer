@@ -5,10 +5,13 @@
  */
 
 const DEFAULT_GLOBAL_COOLDOWN_MINUTES = 30;
+const DEFAULT_HIDE_LONG_VIDEOS = true;
 const COOLDOWN_ALARM_NAME = 'cooldown_expiry_alarm';
+const INACTIVITY_ALARM_NAME = 'inactivity_reset_alarm';
 
-// In-memory ticker interval reference
+// In-memory ticker interval reference & alarm schedule cache
 let activeTimerInterval = null;
+let scheduledInactivityAlarmWhen = null;
 
 /**
  * Get current state object from storage.
@@ -18,7 +21,9 @@ async function getStoredState() {
     'state',
     'remainingTime',
     'cooldownEndTime',
-    'globalCooldownDuration'
+    'globalCooldownDuration',
+    'lastEngagedAt',
+    'hideLongVideos'
   ]);
 
   return {
@@ -27,7 +32,11 @@ async function getStoredState() {
     cooldownEndTime: typeof data.cooldownEndTime === 'number' ? data.cooldownEndTime : null,
     globalCooldownDuration: typeof data.globalCooldownDuration === 'number'
       ? data.globalCooldownDuration
-      : DEFAULT_GLOBAL_COOLDOWN_MINUTES
+      : DEFAULT_GLOBAL_COOLDOWN_MINUTES,
+    lastEngagedAt: typeof data.lastEngagedAt === 'number' ? data.lastEngagedAt : null,
+    hideLongVideos: typeof data.hideLongVideos === 'boolean'
+      ? data.hideLongVideos
+      : DEFAULT_HIDE_LONG_VIDEOS
   };
 }
 
@@ -39,7 +48,9 @@ async function initializeDefaults() {
     'state',
     'remainingTime',
     'cooldownEndTime',
-    'globalCooldownDuration'
+    'globalCooldownDuration',
+    'lastEngagedAt',
+    'hideLongVideos'
   ]);
 
   const updates = {};
@@ -54,6 +65,12 @@ async function initializeDefaults() {
   }
   if (typeof data.globalCooldownDuration !== 'number') {
     updates.globalCooldownDuration = DEFAULT_GLOBAL_COOLDOWN_MINUTES;
+  }
+  if (typeof data.lastEngagedAt === 'undefined') {
+    updates.lastEngagedAt = null;
+  }
+  if (typeof data.hideLongVideos !== 'boolean') {
+    updates.hideLongVideos = DEFAULT_HIDE_LONG_VIDEOS;
   }
 
   if (Object.keys(updates).length > 0) {
@@ -172,6 +189,65 @@ async function updateBadge(stateData) {
 }
 
 /**
+ * Clear any scheduled inactivity reset alarm.
+ */
+async function clearInactivityAlarm() {
+  if (scheduledInactivityAlarmWhen !== null) {
+    scheduledInactivityAlarmWhen = null;
+  }
+  if (chrome.alarms && chrome.alarms.clear) {
+    await chrome.alarms.clear(INACTIVITY_ALARM_NAME);
+  }
+}
+
+/**
+ * Schedule an inactivity reset alarm when an ACTIVE session is paused.
+ */
+async function ensureInactivityAlarm(stateData) {
+  const current = stateData || await getStoredState();
+  if (current.state !== 'ACTIVE' || typeof current.lastEngagedAt !== 'number') {
+    return;
+  }
+
+  const cooldownMinutes = current.globalCooldownDuration || DEFAULT_GLOBAL_COOLDOWN_MINUTES;
+  const targetWhen = current.lastEngagedAt + cooldownMinutes * 60 * 1000;
+
+  if (scheduledInactivityAlarmWhen === targetWhen) {
+    return;
+  }
+
+  scheduledInactivityAlarmWhen = targetWhen;
+  if (chrome.alarms && chrome.alarms.create) {
+    await chrome.alarms.create(INACTIVITY_ALARM_NAME, { when: targetWhen });
+  }
+}
+
+/**
+ * Evaluate if an ACTIVE session has been unaccessed longer than the cooldown duration.
+ * If so, reset the state machine from ACTIVE to IDLE.
+ */
+async function checkInactivityStatus(now = Date.now()) {
+  const current = await getStoredState();
+  if (current.state !== 'ACTIVE') {
+    return false;
+  }
+
+  if (typeof current.lastEngagedAt !== 'number') {
+    await chrome.storage.local.set({ lastEngagedAt: now });
+    return false;
+  }
+
+  const cooldownMinutes = current.globalCooldownDuration || DEFAULT_GLOBAL_COOLDOWN_MINUTES;
+  const cooldownMs = cooldownMinutes * 60 * 1000;
+  if (now - current.lastEngagedAt >= cooldownMs) {
+    await transitionToIdle();
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Evaluate if current cooldown has expired.
  */
 async function checkCooldownStatus() {
@@ -192,11 +268,13 @@ async function checkCooldownStatus() {
 async function transitionToIdle() {
   stopCountdownTimer();
   await chrome.alarms.clear(COOLDOWN_ALARM_NAME);
+  await clearInactivityAlarm();
 
   const updates = {
     state: 'IDLE',
     remainingTime: 0,
-    cooldownEndTime: null
+    cooldownEndTime: null,
+    lastEngagedAt: null
   };
 
   await chrome.storage.local.set(updates);
@@ -208,11 +286,13 @@ async function transitionToIdle() {
  * Transition state machine to ACTIVE.
  */
 async function transitionToActive(durationMinutes) {
+  await clearInactivityAlarm();
   const durationSeconds = Math.round(durationMinutes * 60);
   const updates = {
     state: 'ACTIVE',
     remainingTime: durationSeconds,
-    cooldownEndTime: null
+    cooldownEndTime: null,
+    lastEngagedAt: Date.now()
   };
 
   await chrome.storage.local.set(updates);
@@ -226,6 +306,7 @@ async function transitionToActive(durationMinutes) {
  */
 async function transitionToCooldown() {
   stopCountdownTimer();
+  await clearInactivityAlarm();
 
   const current = await getStoredState();
   const cooldownDurationMinutes = current.globalCooldownDuration || DEFAULT_GLOBAL_COOLDOWN_MINUTES;
@@ -235,7 +316,8 @@ async function transitionToCooldown() {
   const updates = {
     state: 'COOLDOWN',
     remainingTime: 0,
-    cooldownEndTime: cooldownEndTime
+    cooldownEndTime: cooldownEndTime,
+    lastEngagedAt: null
   };
 
   await chrome.storage.local.set(updates);
@@ -255,6 +337,10 @@ async function transitionToCooldown() {
 function startCountdownTimer() {
   stopCountdownTimer();
   activeTimerInterval = setInterval(async () => {
+    if (await checkInactivityStatus()) {
+      return;
+    }
+
     const current = await getStoredState();
     if (current.state !== 'ACTIVE') {
       stopCountdownTimer();
@@ -262,20 +348,29 @@ function startCountdownTimer() {
       return;
     }
 
-    // FR-2.1: Count down ONLY when a browser window is focused AND active tab is YouTube
+    // FR-2.1: Count down ONLY when engaged with YouTube (visible active tab or playing audio)
     const isFocused = await isYouTubeActiveAndFocused();
     await updateBadge(current);
 
     if (!isFocused) {
-      // Automatic pause (FR-2.2): switching tabs, apps, minimizing, or no YouTube tabs
+      // Automatic pause (FR-2.2): ensure inactivity alarm is scheduled for cooldown expiry
+      await ensureInactivityAlarm(current);
       return;
     }
 
+    if (scheduledInactivityAlarmWhen !== null) {
+      await clearInactivityAlarm();
+    }
+
+    const now = Date.now();
     const nextRemaining = current.remainingTime - 1;
     if (nextRemaining <= 0) {
       await transitionToCooldown();
     } else {
-      await chrome.storage.local.set({ remainingTime: nextRemaining });
+      await chrome.storage.local.set({
+        remainingTime: nextRemaining,
+        lastEngagedAt: now
+      });
     }
   }, 1000);
 }
@@ -288,6 +383,7 @@ function stopCountdownTimer() {
     clearInterval(activeTimerInterval);
     activeTimerInterval = null;
   }
+  scheduledInactivityAlarmWhen = null;
 }
 
 /**
@@ -305,6 +401,7 @@ async function setCooldownDuration(durationMinutes) {
   }
 
   await checkCooldownStatus();
+  await checkInactivityStatus();
   const current = await getStoredState();
 
   // Can only decrease cooldown duration when in IDLE mode
@@ -332,10 +429,54 @@ async function setCooldownDuration(durationMinutes) {
   await chrome.storage.local.set(updates);
 
   const updated = { ...current, ...updates };
+  if (updated.state === 'ACTIVE') {
+    const engaged = await isUserEngagedWithYouTube();
+    if (!engaged) {
+      await ensureInactivityAlarm(updated);
+    }
+  }
+
   await updateBadge(updated);
   if (current.state === 'COOLDOWN') {
     notifyTabsStateChanged('COOLDOWN', updated);
   }
+
+  return {
+    success: true,
+    ...updates
+  };
+}
+
+/**
+ * Enable or disable video filtering on the YouTube Home page and Watch Next sidebar.
+ * Can be enabled (true) at any time, but can only be disabled (false) in IDLE mode.
+ */
+async function setHideLongVideos(enabled) {
+  if (typeof enabled !== 'boolean') {
+    return {
+      success: false,
+      error: 'hideLongVideos must be a boolean.'
+    };
+  }
+
+  await checkCooldownStatus();
+  await checkInactivityStatus();
+  const current = await getStoredState();
+
+  if (current.state !== 'IDLE' && !enabled) {
+    return {
+      success: false,
+      error: `Cannot disable video hiding while session is ${current.state}. (Only allowed in IDLE mode).`
+    };
+  }
+
+  const updates = {
+    hideLongVideos: enabled
+  };
+
+  await chrome.storage.local.set(updates);
+  const updated = { ...current, ...updates };
+  notifyTabsStateChanged(updated.state, updated);
 
   return {
     success: true,
@@ -372,6 +513,7 @@ async function decreaseRemainingTime(options) {
   }
 
   await checkCooldownStatus();
+  await checkInactivityStatus();
   const current = await getStoredState();
 
   if (current.state !== 'ACTIVE') {
@@ -432,11 +574,27 @@ function notifyTabsStateChanged(state, data) {
 }
 
 /**
- * Focus and tab change handler to immediately update paused/active badge visual.
+ * Focus and tab change handler to immediately update paused/active badge visual
+ * and manage inactivity reset tracking.
  */
 async function onFocusOrTabChanged() {
+  await checkCooldownStatus();
+  if (await checkInactivityStatus()) {
+    return;
+  }
+
   const current = await getStoredState();
   if (current.state === 'ACTIVE') {
+    const engaged = await isUserEngagedWithYouTube();
+    if (engaged) {
+      await clearInactivityAlarm();
+      await chrome.storage.local.set({ lastEngagedAt: Date.now() });
+      if (activeTimerInterval === null && current.remainingTime > 0) {
+        startCountdownTimer();
+      }
+    } else {
+      await ensureInactivityAlarm(current);
+    }
     await updateBadge(current);
   }
 }
@@ -467,7 +625,7 @@ if (chrome.runtime && chrome.runtime.onConnect) {
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name === 'yt_active_keepalive') {
       port.onDisconnect.addListener(() => {
-        // Handled automatically by focus checks
+        onFocusOrTabChanged();
       });
     }
   });
@@ -477,6 +635,7 @@ if (chrome.runtime && chrome.runtime.onConnect) {
 chrome.runtime.onInstalled.addListener(async () => {
   await initializeDefaults();
   await checkCooldownStatus();
+  await checkInactivityStatus();
   const current = await getStoredState();
   if (current.state === 'ACTIVE' && current.remainingTime > 0) {
     startCountdownTimer();
@@ -486,6 +645,7 @@ chrome.runtime.onInstalled.addListener(async () => {
 
 chrome.runtime.onStartup.addListener(async () => {
   await checkCooldownStatus();
+  await checkInactivityStatus();
   const current = await getStoredState();
   if (current.state === 'ACTIVE' && current.remainingTime > 0) {
     startCountdownTimer();
@@ -499,6 +659,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (current.state === 'COOLDOWN') {
       await transitionToIdle();
     }
+  } else if (alarm.name === INACTIVITY_ALARM_NAME) {
+    const didReset = await checkInactivityStatus();
+    if (!didReset) {
+      const current = await getStoredState();
+      if (current.state === 'ACTIVE') {
+        const engaged = await isUserEngagedWithYouTube();
+        if (!engaged) {
+          await ensureInactivityAlarm(current);
+        }
+      }
+    }
   }
 });
 
@@ -509,6 +680,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'GET_STATE') {
     (async () => {
       await checkCooldownStatus();
+      await checkInactivityStatus();
       const state = await getStoredState();
       sendResponse({ success: true, ...state });
     })();
@@ -518,6 +690,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'START_SESSION') {
     (async () => {
       await checkCooldownStatus();
+      await checkInactivityStatus();
       const current = await getStoredState();
 
       if (current.state !== 'IDLE') {
@@ -552,6 +725,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'SET_HIDE_LONG_VIDEOS') {
+    (async () => {
+      const result = await setHideLongVideos(message.enabled);
+      sendResponse(result);
+    })();
+    return true;
+  }
+
   if (message.type === 'DECREASE_REMAINING_TIME' || message.type === 'SET_REMAINING_TIME') {
     (async () => {
       const result = await decreaseRemainingTime(message);
@@ -565,10 +746,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     DEFAULT_GLOBAL_COOLDOWN_MINUTES,
+    DEFAULT_HIDE_LONG_VIDEOS,
     COOLDOWN_ALARM_NAME,
+    INACTIVITY_ALARM_NAME,
     getStoredState,
     initializeDefaults,
     checkCooldownStatus,
+    checkInactivityStatus,
     transitionToIdle,
     transitionToActive,
     transitionToCooldown,
@@ -579,6 +763,8 @@ if (typeof module !== 'undefined' && module.exports) {
     isUserEngagedWithYouTube,
     updateBadge,
     setCooldownDuration,
-    decreaseRemainingTime
+    setHideLongVideos,
+    decreaseRemainingTime,
+    onFocusOrTabChanged
   };
 }

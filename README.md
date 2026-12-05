@@ -10,16 +10,15 @@ Inspired by [Clockwise TV](https://www.clockwisetv.com/), created with Antigravi
 
 ## Features
 
-- **Forced Session Initialization (`IDLE` state)**: Intercepts YouTube upon arrival with a clean modal. Interaction is completely blocked until you declare your intended session duration in minutes (presets or custom input).
-- **Duration-Based Feed Hiding**: Dynamically inspects video cards across YouTube feeds (Home, Search, Subscriptions, and Recommendations) and hides videos (`display: none`) that exceed your remaining session time budget.
-- **Non-Standard Content Hiding**: Automatically hides livestreams, upcoming premieres, and playlists/mixes from feeds so they cannot bypass session time limits.
-- **Flexible Watch-Page Policy**: Videos opened directly (via bookmarks, external links, or feed clicks) can be watched, paused, and resumed freely. Playback is strictly bounded by the active session timer.
+- **Forced Session Initialization (`IDLE` state)**: Intercepts YouTube upon arrival with a modal requiring you to set a session duration in minutes before browsing.
+- **Scoped Feed Hiding**: When enabled, hides videos exceeding your remaining session time—plus livestreams, premieres, playlists, and mixes—on the **Home page** (`/`) and **Watch Next sidebar** (`/watch`). Search, channel pages, and subscriptions are never filtered. Can be toggled off in Options while `IDLE`.
+- **Flexible Watch-Page Policy**: Videos opened directly can be watched, paused, and resumed freely, bounded by the active session timer.
 - **Smart Engagement & Background Audio Tracking**:
-  - The timer counts down when YouTube is visible in any open, non-minimized window—even if you are working in another window, editor, or application (side-by-side or multi-monitor).
-  - The timer continues counting down if a YouTube tab is playing audio in the background (`tab.audible`).
-  - The timer pauses automatically when you cannot be engaged with YouTube in any way (e.g. silent background tabs, silent minimized windows, or all YouTube tabs closed).
-- **Mandatory Wall-Clock Cooldown (`COOLDOWN` state)**: When your session expires, all media halts immediately across all open tabs, and YouTube is locked behind a full-page cooldown countdown screen. Cooldown runs on wall-clock time via `chrome.alarms`.
-- **Strict Lockout Rule**: Global cooldown duration cannot be modified or reduced during an active session or cooldown period (inputs are grayed out).
+  - Counts down when YouTube is visible in an open, non-minimized window (including multi-monitor/side-by-side work) or playing background audio (`tab.audible`).
+  - Pauses automatically when disengaged (silent and not visible).
+- **Inactivity Auto-Reset**: If an `ACTIVE` session goes unaccessed (paused) longer than the cooldown duration, it automatically resets to `IDLE`.
+- **Mandatory Wall-Clock Cooldown (`COOLDOWN` state)**: When your session expires, all media halts across open tabs and YouTube locks behind a cooldown timer backed by `chrome.alarms`.
+- **Lockout Rules**: Cooldown duration can only be decreased in `IDLE` (can be increased anytime). Video filtering can only be disabled in `IDLE` (can be enabled anytime). Remaining time can only be decreased while `ACTIVE`.
 - **Dynamic Toolbar Badge**:
   - 🟦 **Blue (`15m` / `45s`)**: Active session, counting down on YouTube.
   - ⬜ **Gray (`15m`)**: Active session, paused (disengaged).
@@ -52,28 +51,28 @@ Use **Load Temporary Add-on** and select `manifest.json`.
 
 ## Configuration
 
-To adjust the mandatory cooldown duration:
-1. Right-click the extension icon in the toolbar and select **Options** (or open `chrome://extensions` $\rightarrow$ YouTube Session Timer $\rightarrow$ **Details** $\rightarrow$ **Extension options**).
-2. Set your preferred **Mandatory Cooldown Duration** (in minutes; default is 30 minutes).
-3. Click **Save Settings**.
-   > *Note: Settings can only be modified while in the `IDLE` state.*
+Open the extension's **Options** page to:
+1. Set **Cooldown** duration in minutes (default: 30; decreases require `IDLE`).
+2. Toggle **Hide long videos on Home & Up Next** (disabling requires `IDLE`).
+3. Reduce **Remaining Time** during an `ACTIVE` session (`0` starts cooldown immediately).
 
 ---
 
 ## Automated Testing
 
-The project includes an automated unit test suite using Node.js's built-in test runner (`node:test`) and a Chrome API mock:
+Run the Node.js unit test suite (`node:test`):
 
 ```bash
 npm test
 ```
 
-All 21 unit tests cover:
-- Core 3-state machine transitions (`IDLE`, `ACTIVE`, `COOLDOWN`).
-- Timestamp and natural language aria-label duration parsing.
-- Focus, multi-monitor, and background audio engagement tracking.
+All 34 unit tests cover:
+- Core 3-state machine transitions (`IDLE`, `ACTIVE`, `COOLDOWN`) and inactivity auto-reset.
+- Timestamp and aria-label duration parsing.
+- Engagement, multi-monitor, and background audio tracking.
 - Multi-tab synchronization and cooldown broadcast interruption.
-- Cooldown settings lockout enforcement.
+- Cooldown, remaining time, and filtering lockout enforcement.
+- Page-scoped filtering (Home and Watch Next sidebar only) and filter toggle behavior.
 
 ---
 

@@ -5,7 +5,6 @@
 document.addEventListener('DOMContentLoaded', async () => {
   const form = document.getElementById('settings-form');
   const cooldownInput = document.getElementById('cooldown-input');
-  const lockoutWarning = document.getElementById('lockout-warning');
   const feedbackMsg = document.getElementById('feedback-msg');
   const saveBtn = document.getElementById('save-btn');
 
@@ -14,18 +13,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   const decreaseBtn = document.getElementById('decrease-time-btn');
   const decreaseHint = document.getElementById('decrease-hint');
   const currentRemainingMins = document.getElementById('current-remaining-mins');
-  const decreaseLockoutWarning = document.getElementById('decrease-lockout-warning');
   const decreaseFeedbackMsg = document.getElementById('decrease-feedback-msg');
+
+  const hideLongVideosToggle = document.getElementById('hide-long-videos-toggle');
+  const filterFeedbackMsg = document.getElementById('filter-feedback-msg');
 
   const currentStateVal = document.getElementById('current-state-val');
   const remainingTimeVal = document.getElementById('remaining-time-val');
   const cooldownRemainingVal = document.getElementById('cooldown-remaining-val');
 
+  let isSavingFilterSetting = false;
   let currentSettings = {
     state: 'IDLE',
     globalCooldownDuration: 30,
     remainingTime: 0,
-    cooldownEndTime: null
+    cooldownEndTime: null,
+    hideLongVideos: true
   };
 
   /**
@@ -72,11 +75,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     saveBtn.disabled = false;
     if (currentSettings.state === 'ACTIVE' || currentSettings.state === 'COOLDOWN') {
       cooldownInput.min = String(currentSettings.globalCooldownDuration);
-      lockoutWarning.style.display = 'block';
-      lockoutWarning.innerHTML = `<strong>Notice:</strong> Cooldown duration can be increased at any time, but only decreased in Idle mode (current: ${currentSettings.globalCooldownDuration} min${currentSettings.globalCooldownDuration === 1 ? '' : 's'}).`;
     } else {
       cooldownInput.min = '1';
-      lockoutWarning.style.display = 'none';
     }
 
     // Active session controls rule:
@@ -84,15 +84,23 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (currentSettings.state === 'ACTIVE') {
       decreaseInput.disabled = false;
       decreaseBtn.disabled = false;
-      decreaseLockoutWarning.style.display = 'none';
       decreaseHint.style.display = 'block';
-      const remainingMins = Math.ceil(currentSettings.remainingTime / 60);
-      currentRemainingMins.textContent = `${formatSeconds(currentSettings.remainingTime)} (~${remainingMins} min${remainingMins === 1 ? '' : 's'})`;
+      currentRemainingMins.textContent = formatSeconds(currentSettings.remainingTime);
     } else {
       decreaseInput.disabled = true;
       decreaseBtn.disabled = true;
-      decreaseLockoutWarning.style.display = 'block';
       decreaseHint.style.display = 'none';
+    }
+
+    // Video filtering rule:
+    // Can be enabled at any time, but only disabled in IDLE mode.
+    if (!isSavingFilterSetting) {
+      hideLongVideosToggle.checked = currentSettings.hideLongVideos;
+    }
+    if (currentSettings.state !== 'IDLE') {
+      hideLongVideosToggle.disabled = isSavingFilterSetting || currentSettings.hideLongVideos === true;
+    } else {
+      hideLongVideosToggle.disabled = isSavingFilterSetting;
     }
   }
 
@@ -108,7 +116,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         state: response.state,
         globalCooldownDuration: response.globalCooldownDuration,
         remainingTime: response.remainingTime,
-        cooldownEndTime: response.cooldownEndTime
+        cooldownEndTime: response.cooldownEndTime,
+        hideLongVideos: typeof response.hideLongVideos === 'boolean' ? response.hideLongVideos : true
       };
 
       if (document.activeElement !== cooldownInput) {
@@ -128,7 +137,8 @@ document.addEventListener('DOMContentLoaded', async () => {
           state: response.state,
           globalCooldownDuration: response.globalCooldownDuration,
           remainingTime: response.remainingTime,
-          cooldownEndTime: response.cooldownEndTime
+          cooldownEndTime: response.cooldownEndTime,
+          hideLongVideos: typeof response.hideLongVideos === 'boolean' ? response.hideLongVideos : true
         };
         updateStatusDisplay();
       }
@@ -143,14 +153,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     const newDuration = parseInt(cooldownInput.value, 10);
     if (isNaN(newDuration) || newDuration <= 0) {
       feedbackMsg.className = 'feedback-msg error';
-      feedbackMsg.textContent = 'Please enter a valid positive duration in minutes.';
+      feedbackMsg.textContent = 'Enter a positive number.';
       feedbackMsg.style.display = 'block';
       return;
     }
 
     if (currentSettings.state !== 'IDLE' && newDuration < currentSettings.globalCooldownDuration) {
       feedbackMsg.className = 'feedback-msg error';
-      feedbackMsg.textContent = `Cooldown duration cannot be decreased while session is ${currentSettings.state} (minimum allowed: ${currentSettings.globalCooldownDuration} mins).`;
+      feedbackMsg.textContent = `Minimum ${currentSettings.globalCooldownDuration} min while ${currentSettings.state}.`;
       feedbackMsg.style.display = 'block';
       return;
     }
@@ -160,12 +170,49 @@ document.addEventListener('DOMContentLoaded', async () => {
       (response) => {
         if (chrome.runtime.lastError || !response || !response.success) {
           feedbackMsg.className = 'feedback-msg error';
-          feedbackMsg.textContent = response?.error || 'Failed to update settings.';
+          feedbackMsg.textContent = response?.error || 'Update failed.';
           feedbackMsg.style.display = 'block';
         } else {
           feedbackMsg.className = 'feedback-msg success';
-          feedbackMsg.textContent = 'Cooldown settings saved successfully!';
+          feedbackMsg.textContent = 'Saved.';
           feedbackMsg.style.display = 'block';
+          loadSettings();
+        }
+      }
+    );
+  });
+
+  // Handle video filtering toggle change
+  hideLongVideosToggle.addEventListener('change', () => {
+    filterFeedbackMsg.style.display = 'none';
+    const desiredEnabled = hideLongVideosToggle.checked;
+
+    if (currentSettings.state !== 'IDLE' && !desiredEnabled) {
+      hideLongVideosToggle.checked = currentSettings.hideLongVideos;
+      filterFeedbackMsg.className = 'feedback-msg error';
+      filterFeedbackMsg.textContent = `Locked while ${currentSettings.state}.`;
+      filterFeedbackMsg.style.display = 'block';
+      return;
+    }
+
+    isSavingFilterSetting = true;
+    updateStatusDisplay();
+
+    chrome.runtime.sendMessage(
+      { type: 'SET_HIDE_LONG_VIDEOS', enabled: desiredEnabled },
+      (response) => {
+        isSavingFilterSetting = false;
+        if (chrome.runtime.lastError || !response || !response.success) {
+          hideLongVideosToggle.checked = currentSettings.hideLongVideos;
+          filterFeedbackMsg.className = 'feedback-msg error';
+          filterFeedbackMsg.textContent = response?.error || 'Update failed.';
+          filterFeedbackMsg.style.display = 'block';
+          updateStatusDisplay();
+        } else {
+          currentSettings.hideLongVideos = response.hideLongVideos;
+          filterFeedbackMsg.className = 'feedback-msg success';
+          filterFeedbackMsg.textContent = response.hideLongVideos ? 'Enabled.' : 'Disabled.';
+          filterFeedbackMsg.style.display = 'block';
           loadSettings();
         }
       }
@@ -179,7 +226,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (currentSettings.state !== 'ACTIVE') {
       decreaseFeedbackMsg.className = 'feedback-msg error';
-      decreaseFeedbackMsg.textContent = 'Cannot adjust remaining time: session is not Active.';
+      decreaseFeedbackMsg.textContent = 'Session not active.';
       decreaseFeedbackMsg.style.display = 'block';
       return;
     }
@@ -187,7 +234,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const newMinutes = parseFloat(decreaseInput.value);
     if (isNaN(newMinutes) || newMinutes < 0) {
       decreaseFeedbackMsg.className = 'feedback-msg error';
-      decreaseFeedbackMsg.textContent = 'Please enter a valid non-negative number of minutes (enter 0 for immediate cooldown).';
+      decreaseFeedbackMsg.textContent = 'Enter 0 or more.';
       decreaseFeedbackMsg.style.display = 'block';
       return;
     }
@@ -195,7 +242,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const newSeconds = Math.round(newMinutes * 60);
     if (newSeconds >= currentSettings.remainingTime) {
       decreaseFeedbackMsg.className = 'feedback-msg error';
-      decreaseFeedbackMsg.textContent = `New remaining time must be strictly less than the current remaining time (${formatSeconds(currentSettings.remainingTime)}).`;
+      decreaseFeedbackMsg.textContent = `Must be under ${formatSeconds(currentSettings.remainingTime)}.`;
       decreaseFeedbackMsg.style.display = 'block';
       return;
     }
@@ -205,15 +252,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       (response) => {
         if (chrome.runtime.lastError || !response || !response.success) {
           decreaseFeedbackMsg.className = 'feedback-msg error';
-          decreaseFeedbackMsg.textContent = response?.error || 'Failed to decrease session time.';
+          decreaseFeedbackMsg.textContent = response?.error || 'Update failed.';
           decreaseFeedbackMsg.style.display = 'block';
         } else {
           decreaseFeedbackMsg.className = 'feedback-msg success';
-          if (newMinutes === 0 || response.state === 'COOLDOWN') {
-            decreaseFeedbackMsg.textContent = 'Session ended early. Immediate cooldown initiated!';
-          } else {
-            decreaseFeedbackMsg.textContent = `Remaining time decreased to ${newMinutes} minute${newMinutes === 1 ? '' : 's'}!`;
-          }
+          decreaseFeedbackMsg.textContent =
+            newMinutes === 0 || response.state === 'COOLDOWN'
+              ? 'Cooldown started.'
+              : `Set to ${newMinutes}m.`;
           decreaseFeedbackMsg.style.display = 'block';
           decreaseInput.value = '';
           loadSettings();

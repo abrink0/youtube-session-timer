@@ -18,6 +18,7 @@
   let currentState = 'IDLE';
   let currentRemainingTime = 0;
   let currentCooldownEndTime = null;
+  let currentHideLongVideos = true;
 
   // Keepalive port to prevent Service Worker sleep during active YouTube sessions (TC-1)
   let keepAlivePort = null;
@@ -30,6 +31,9 @@
   let activeReevalInterval = null;
   let mutationObserver = null;
   let isMutationPending = false;
+
+  const WATCH_NEXT_SIDEBAR_SELECTORS =
+    '#related, ytd-watch-next-secondary-results-renderer, [section-identifier="related-items"]';
 
   // Target selectors for YouTube video cards
   const CARD_SELECTORS = [
@@ -156,6 +160,42 @@
   }
 
   /**
+   * Determine whether the given pathname supports feed filtering (Home page or Watch page).
+   */
+  function isFilterablePage(pathname = window.location.pathname) {
+    return pathname === '/' || pathname === '' || pathname === '/watch';
+  }
+
+  /**
+   * Determine whether a specific video card should be filtered on the current page.
+   * Only cards on the main Home page ('/') or inside the Watch Next sidebar on '/watch'
+   * are filtered. Search, channels, subscriptions, and all other pages are excluded.
+   */
+  function shouldFilterCardOnPage(card, pathname = window.location.pathname) {
+    if (pathname === '/' || pathname === '') {
+      return true;
+    }
+    if (pathname === '/watch') {
+      return Boolean(
+        card &&
+        typeof card.closest === 'function' &&
+        card.closest(WATCH_NEXT_SIDEBAR_SELECTORS)
+      );
+    }
+    return false;
+  }
+
+  /**
+   * Restore a single card if it was previously hidden by the extension.
+   */
+  function unhideCard(card) {
+    if (card && card.getAttribute('data-yt-limiter-hidden') === 'true') {
+      card.style.display = '';
+      card.removeAttribute('data-yt-limiter-hidden');
+    }
+  }
+
+  /**
    * Filter a single card against remainingTime.
    */
   function filterCard(card, remainingTime) {
@@ -172,22 +212,30 @@
         card.setAttribute('data-yt-limiter-hidden', 'true');
       }
     } else {
-      if (card.getAttribute('data-yt-limiter-hidden') === 'true') {
-        card.style.display = '';
-        card.removeAttribute('data-yt-limiter-hidden');
-      }
+      unhideCard(card);
     }
   }
 
   /**
-   * Scan and filter all video cards in the DOM.
+   * Scan and filter all eligible video cards in the DOM.
    */
   function filterAllCards(remainingTime) {
     if (currentState !== 'ACTIVE') return;
 
+    const pathname = window.location ? window.location.pathname : '/';
+    if (!currentHideLongVideos || !isFilterablePage(pathname)) {
+      unhideAllCards();
+      return;
+    }
+
     const cards = document.querySelectorAll(CARD_SELECTORS);
     for (let i = 0; i < cards.length; i++) {
-      filterCard(cards[i], remainingTime);
+      const card = cards[i];
+      if (!shouldFilterCardOnPage(card, pathname)) {
+        unhideCard(card);
+        continue;
+      }
+      filterCard(card, remainingTime);
     }
   }
 
@@ -632,7 +680,7 @@
    * Start DOM observer for dynamically loaded cards in feeds.
    */
   function startFeedObserver() {
-    if (!mutationObserver) {
+    if (!mutationObserver && typeof MutationObserver !== 'undefined') {
       mutationObserver = new MutationObserver(() => {
         if (currentState !== 'ACTIVE') return;
         if (!isMutationPending) {
@@ -725,6 +773,9 @@
     currentState = data.state || 'IDLE';
     currentRemainingTime = typeof data.remainingTime === 'number' ? data.remainingTime : 0;
     currentCooldownEndTime = data.cooldownEndTime || null;
+    if (typeof data.hideLongVideos === 'boolean') {
+      currentHideLongVideos = data.hideLongVideos;
+    }
 
     setupKeepAlivePort();
 
@@ -758,8 +809,8 @@
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
 
-    if (changes.state || changes.cooldownEndTime || changes.remainingTime) {
-      chrome.storage.local.get(['state', 'cooldownEndTime', 'remainingTime'], (data) => {
+    if (changes.state || changes.cooldownEndTime || changes.remainingTime || changes.hideLongVideos) {
+      chrome.storage.local.get(['state', 'cooldownEndTime', 'remainingTime', 'hideLongVideos'], (data) => {
         applyState(data);
       });
     }
@@ -772,7 +823,8 @@
       applyState({
         state: message.state,
         cooldownEndTime: message.data?.cooldownEndTime,
-        remainingTime: message.data?.remainingTime
+        remainingTime: message.data?.remainingTime,
+        hideLongVideos: message.data?.hideLongVideos
       });
     }
   });
@@ -820,7 +872,14 @@
     module.exports = {
       parseTimestampToSeconds,
       parseAriaLabelToSeconds,
-      getVideoCardInfo
+      getVideoCardInfo,
+      isFilterablePage,
+      shouldFilterCardOnPage,
+      filterCard,
+      filterAllCards,
+      unhideAllCards,
+      stopFeedObserver,
+      applyState
     };
   }
 })();

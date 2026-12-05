@@ -15,22 +15,23 @@ This document describes the architectural layout, modules, data flows, and inter
 │  │ (content.js)           │                  │ (options.html / .js)      │  │
 │  │                        │                  │                           │  │
 │  │ • Shadow DOM Host      │                  │ • Cooldown duration form  │  │
-│  │ • Feed Card Filter     │                  │ • Lockout visual state    │  │
-│  │ • Media Interceptor    │                  │ • Real-time status sync   │  │
-│  └───────────┬────────────┘                  └─────────────┬─────────────┘  │
-│              │ Port: yt_active_keepalive                   │                │
+│  │ • Scoped Card Filter   │                  │ • Filtering toggle        │  │
+│  │ • Media Interceptor    │                  │ • Remaining time control  │  │
+│  └───────────┬────────────┘                  │ • Real-time status sync   │  │
+│              │ Port: yt_active_keepalive     └─────────────┬─────────────┘  │
 │              │ Runtime Messages: GET_STATE / START_SESSION │ Messages:      │
 │              │ Storage changes (onChanged)                 │ GET_STATE      │
 │              ▼                                             │ SET_COOLDOWN   │
 │  ┌─────────────────────────────────────────────────────────┴─────────────┐  │
 │  │ Background Service Worker (background.js)                             │  │
 │  │                                                                       │  │
-│  │ • 3-State Machine: IDLE ──> ACTIVE ──> COOLDOWN                       │  │
+│  │ • 3-State Machine: IDLE <──> ACTIVE ──> COOLDOWN                      │  │
 │  │ • Engagement Tracking: isUserEngagedWithYouTube()                     │  │
 │  │   - Visible tab in non-minimized window                               │  │
 │  │   - Background audio playback (tab.audible)                           │  │
+│  │ • Inactivity Reset: checkInactivityStatus()                           │  │
 │  │ • Action Toolbar Badge Engine (updateBadge)                           │  │
-│  │ • Alarm Manager (COOLDOWN_ALARM_NAME via chrome.alarms)               │  │
+│  │ • Alarm Manager (COOLDOWN_ALARM_NAME, INACTIVITY_ALARM_NAME)          │  │
 │  └───────────────────────────────────┬───────────────────────────────────┘  │
 │                                      │                                      │
 │                                      ▼                                      │
@@ -40,6 +41,8 @@ This document describes the architectural layout, modules, data flows, and inter
 │                        │ • remainingTime           │                        │
 │                        │ • cooldownEndTime         │                        │
 │                        │ • globalCooldownDuration  │                        │
+│                        │ • lastEngagedAt           │                        │
+│                        │ • hideLongVideos          │                        │
 │                        └───────────────────────────┘                        │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -65,30 +68,30 @@ This document describes the architectural layout, modules, data flows, and inter
 The central orchestrator and single source of truth for session time and state.
 
 #### Key Functions
-- `getStoredState()`: Retrieves `{ state, remainingTime, cooldownEndTime, globalCooldownDuration }` from `chrome.storage.local`.
-- `initializeDefaults()`: Ensures initial install defaults exist (`state: 'IDLE'`, `globalCooldownDuration: 30`).
+- `getStoredState()`: Retrieves `{ state, remainingTime, cooldownEndTime, globalCooldownDuration, lastEngagedAt, hideLongVideos }` from `chrome.storage.local`.
+- `initializeDefaults()`: Ensures initial install defaults exist (`state: 'IDLE'`, `globalCooldownDuration: 30`, `hideLongVideos: true`).
 - `isYouTubeUrl(url)`: Validates if a URL belongs to YouTube (`www.youtube.com`, `youtube.com`, `m.youtube.com`, `music.youtube.com`).
 - `isUserEngagedWithYouTube()`: Evaluates if:
   1. Any YouTube tab has `tab.audible === true` (background audio), OR
   2. Any YouTube tab is active in a non-minimized browser window (`win.state !== 'minimized'`).
+- `checkInactivityStatus(now)`: Resets `ACTIVE` to `IDLE` if `now - lastEngagedAt >= globalCooldownDuration * 60 * 1000`.
+- `ensureInactivityAlarm(stateData)` / `clearInactivityAlarm()`: Schedules or clears `INACTIVITY_ALARM_NAME` (`lastEngagedAt + cooldownMs`) when `ACTIVE` is paused/resumed.
+- `setHideLongVideos(enabled)`: Enables `hideLongVideos` anytime; rejects disabling (`false`) outside `IDLE`.
 - `updateBadge(stateData)`: Formats and colors the toolbar badge:
   - `IDLE`: Text `""`.
   - `ACTIVE`: Text `${mins}m` or `${secs}s`; Blue (`#2563eb`) if engaged, Gray (`#6b7280`) if disengaged.
   - `COOLDOWN`: Text `${mins}m` or `${secs}s`; Red (`#ef4444`).
 - `transitionToIdle()`: Clears alarms, stops ticker, resets state to `IDLE`, clears badge, and notifies open tabs.
-- `transitionToActive(durationMinutes)`: Sets `remainingTime = durationMinutes * 60`, starts 1-second countdown ticker, updates badge, and notifies open tabs.
-- `transitionToCooldown()`: Stops countdown, sets `cooldownEndTime = Date.now() + cooldownMs`, schedules `chrome.alarms` alarm, and notifies open tabs.
-- `startCountdownTimer()`: Runs a 1-second interval while in `ACTIVE`. Decrements `remainingTime` only when `isUserEngagedWithYouTube()` is true.
+- `transitionToActive(durationMinutes)`: Sets `remainingTime = durationMinutes * 60` and `lastEngagedAt = Date.now()`, starts 1-second countdown ticker, updates badge, and notifies open tabs.
+- `transitionToCooldown()`: Stops countdown, clears alarms, sets `cooldownEndTime = Date.now() + cooldownMs`, schedules `COOLDOWN_ALARM_NAME`, and notifies open tabs.
+- `startCountdownTimer()`: Runs a 1-second interval while in `ACTIVE`. Checks inactivity first; decrements `remainingTime` and updates `lastEngagedAt` when engaged, or schedules `INACTIVITY_ALARM_NAME` when paused.
 - `notifyTabsStateChanged(state, data)`: Broadcasts `{ type: 'STATE_CHANGED', state, data }` to all open YouTube tabs.
 
 #### Event Listeners
-- `chrome.windows.onFocusChanged`: Updates badge engagement status when switching windows.
-- `chrome.tabs.onActivated`: Updates badge engagement status when switching tabs.
-- `chrome.tabs.onUpdated`: Listens for `changeInfo.audible` (audio start/stop) and URL changes.
-- `chrome.tabs.onRemoved`: Updates badge engagement when tabs close.
-- `chrome.alarms.onAlarm`: Wakes the service worker on cooldown expiration and calls `transitionToIdle()`.
-- `chrome.runtime.onConnect`: Accepts keepalive port (`yt_active_keepalive`) from active YouTube tabs.
-- `chrome.runtime.onMessage`: Handles `GET_STATE`, `START_SESSION`, and `SET_COOLDOWN_DURATION`.
+- `chrome.windows.onFocusChanged`, `chrome.tabs.onActivated`, `chrome.tabs.onUpdated`, `chrome.tabs.onRemoved`: Runs `onFocusOrTabChanged()` to check inactivity, manage `INACTIVITY_ALARM_NAME`, and update badge engagement status.
+- `chrome.alarms.onAlarm`: Handles `COOLDOWN_ALARM_NAME` and `INACTIVITY_ALARM_NAME`.
+- `chrome.runtime.onConnect`: Accepts keepalive port (`yt_active_keepalive`) from active YouTube tabs and runs `onFocusOrTabChanged()` on disconnect.
+- `chrome.runtime.onMessage`: Handles `GET_STATE`, `START_SESSION`, `SET_COOLDOWN_DURATION`, `SET_HIDE_LONG_VIDEOS`, and `DECREASE_REMAINING_TIME`.
 
 ---
 
@@ -103,9 +106,11 @@ Injected into all YouTube pages. Manages the DOM overlays, card filtering, and m
 - `parseTimestampToSeconds(text)`: Parses strings like `12:34` (754s) or `1:02:03` (3723s).
 - `parseAriaLabelToSeconds(text)`: Parses natural language accessibility labels like `14 minutes, 20 seconds`.
 - `getVideoCardInfo(card)`: Inspects badges, overlay styles, and metadata. Returns `{ isNonStandard: true }` for livestreams, premieres, and playlists, or `{ seconds: number }` for standard videos.
-- `filterCard(card, remainingTime)`: Sets `card.style.display = 'none'` and tags `data-yt-limiter-hidden="true"` if duration exceeds remaining time.
-- `filterAllCards(remainingTime)`: Scans all elements matching `CARD_SELECTORS` across the page.
-- `unhideAllCards()`: Restores `display = ''` on previously hidden cards when entering `IDLE`.
+- `isFilterablePage(pathname)`: Returns `true` only for `/` (Home) and `/watch`.
+- `shouldFilterCardOnPage(card, pathname)`: Returns `true` for all cards on `/`, and on `/watch` only for cards inside `#related, ytd-watch-next-secondary-results-renderer, [section-identifier="related-items"]`.
+- `filterCard(card, remainingTime)`: Sets `card.style.display = 'none'` and tags `data-yt-limiter-hidden="true"` if duration exceeds remaining time or content is non-standard.
+- `filterAllCards(remainingTime)`: Scans elements matching `CARD_SELECTORS`, unhides all cards if `!currentHideLongVideos` or `!isFilterablePage()`, and otherwise filters only cards matching `shouldFilterCardOnPage()`.
+- `unhideCard(card)` / `unhideAllCards()`: Restores `display = ''` on previously hidden cards.
 - `pauseMedia()`: Halts and pauses all `<video>` and `<audio>` elements.
 - `setupKeepAlivePort()`: Opens a `chrome.runtime.connect` port to keep the background worker alive while in `ACTIVE`.
 - `ensureOverlayMounted()`: Re-attaches `#yt-session-limiter-host` if it is removed by YouTube's SPA router.
@@ -119,10 +124,10 @@ Injected into all YouTube pages. Manages the DOM overlays, card filtering, and m
 ---
 
 ### 4. `options.html`, `options.js`, `options.css`
-The user configuration interface.
-- **Form Controls**: Allows configuring `globalCooldownDuration` (in minutes).
-- **Lockout Enforcement**: If state is `ACTIVE` or `COOLDOWN`, the input and save button are grayed out (`disabled = true`) and a lockout explanation banner is displayed.
-- **Live Status Monitor**: Queries `GET_STATE` every second to display real-time session remaining and cooldown remaining values.
+Minimal dark-mode configuration interface.
+- **Form Controls**: Configures `globalCooldownDuration`, toggles `hideLongVideos`, and reduces active `remainingTime`.
+- **Lockout Enforcement**: Disables `hideLongVideos` toggle when `hideLongVideos` is `true` outside `IDLE`, disables remaining-time reduction outside `ACTIVE`, and enforces `cooldownInput.min` outside `IDLE` without notice banners.
+- **Live Status Monitor**: Queries `GET_STATE` every second to display state, session remaining, and cooldown remaining values.
 
 ---
 
@@ -130,10 +135,12 @@ The user configuration interface.
 Unit tests executed using Node.js's built-in test runner (`node --test`).
 - **Mock Environment**: Emulates `chrome.storage`, `chrome.alarms`, `chrome.runtime`, `chrome.action`, `chrome.windows`, and `chrome.tabs`.
 - **Test Suites**:
-  1. **State Machine Transitions**: Default initialization, input validation, `IDLE` $\rightarrow$ `ACTIVE` $\rightarrow$ `COOLDOWN` $\rightarrow$ `IDLE`, and cooldown lockout.
+  1. **State Machine Transitions**: Default initialization, input validation, `IDLE` $\rightarrow$ `ACTIVE` $\rightarrow$ `COOLDOWN` $\rightarrow$ `IDLE`, cooldown lockout, and decreasing remaining time.
   2. **Phase 2 Engagement Tracking**: Multi-monitor window selection, background audio (`tab.audible`), disengaged pause, and toolbar badge updates.
   3. **Phase 4 Multi-Tab Synchronization & Edge Cases**: Multi-tab message broadcasting, shared session state.
   4. **Duration Parsing Helpers**: Timestamp parsing (`MM:SS`, `HH:MM:SS`), aria-label natural language parsing, and invalid input handling.
+  5. **Inactivity Reset & Video Filtering Options**: Inactivity resets (`checkInactivityStatus`, `GET_STATE`, `INACTIVITY_ALARM_NAME`), alarm scheduling/clearing, and `SET_HIDE_LONG_VIDEOS` lockouts.
+  6. **Content Script Page Scoping & Video Filtering Toggle**: Home (`/`) and Watch Next sidebar (`/watch`) scoping, excluding search/channels/subscriptions, and disabling all filtering when `hideLongVideos` is `false`.
 
 ---
 
@@ -146,12 +153,15 @@ Unit tests executed using Node.js's built-in test runner (`node --test`).
 | `remainingTime` | `number` | Remaining active session duration in seconds. |
 | `cooldownEndTime` | `number \| null` | Unix timestamp in ms when cooldown expires. |
 | `globalCooldownDuration` | `number` | Cooldown length in minutes (default: 30). |
+| `lastEngagedAt` | `number \| null` | Unix timestamp in ms when user was last engaged in `ACTIVE`. |
+| `hideLongVideos` | `boolean` | Enables Home & Watch Next filtering (default: `true`). |
 
 ### Runtime Messages (`chrome.runtime.sendMessage`)
 | Type | Sender | Recipient | Payload | Response |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET_STATE` | Options / Content | Background | `{}` | `{ success: true, state, remainingTime, cooldownEndTime, globalCooldownDuration }` |
+| `GET_STATE` | Options / Content | Background | `{}` | `{ success: true, state, remainingTime, cooldownEndTime, globalCooldownDuration, lastEngagedAt, hideLongVideos }` |
 | `START_SESSION` | Content Script | Background | `{ durationMinutes }` | `{ success: true, state: 'ACTIVE', remainingTime }` or `{ success: false, error }` |
 | `SET_COOLDOWN_DURATION` | Options Page | Background | `{ durationMinutes }` | `{ success: true, globalCooldownDuration }` or `{ success: false, error }` |
+| `SET_HIDE_LONG_VIDEOS` | Options Page | Background | `{ enabled }` | `{ success: true, hideLongVideos }` or `{ success: false, error }` |
 | `DECREASE_REMAINING_TIME` | Options Page | Background | `{ durationMinutes }` | `{ success: true, remainingTime, state }` or `{ success: false, error }` |
 | `STATE_CHANGED` | Background | Content Tabs | `{ state, data }` | Broadcast notification to open tabs. |

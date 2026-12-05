@@ -31,27 +31,35 @@ When modifying or extending this extension, you **must** preserve these invarian
 
 1. **State Persistence**:
    - Background service workers in MV3 terminate after ~30 seconds of inactivity.
-   - **Never** rely on in-memory variables as the single source of truth for `state`, `remainingTime`, or `cooldownEndTime`. All state must be read from and written to `chrome.storage.local`.
-   - Cooldown wakeups must use `chrome.alarms` (`when: cooldownEndTime`).
+   - **Never** rely on in-memory variables as the single source of truth for `state`, `remainingTime`, `cooldownEndTime`, `lastEngagedAt`, or `hideLongVideos`. All state must be read from and written to `chrome.storage.local`.
+   - Cooldown and inactivity wakeups must use `chrome.alarms` (`COOLDOWN_ALARM_NAME` at `cooldownEndTime`, `INACTIVITY_ALARM_NAME` at `lastEngagedAt + cooldownMs`).
 
-2. **DOM Safety (No Element Deletions)**:
+2. **DOM Safety & Page Scoping**:
    - When filtering videos out of YouTube feeds, **never** call `element.remove()`.
    - YouTube's Polymer virtualized renderer relies on DOM node presence for layout recycling. Removing nodes breaks infinite scroll and causes layout crashes.
    - Always hide cards using `card.style.display = 'none'` and tag them with `data-yt-limiter-hidden="true"`.
+   - Only filter cards on the main Home page (`/`) and inside the Watch Next sidebar (`#related`, `ytd-watch-next-secondary-results-renderer`, `[section-identifier="related-items"]`) on `/watch`. Never hide cards on search, channel, subscription, or other pages. When `hideLongVideos` is `false`, disable all filtering (including livestreams, premieres, playlists, and mixes).
 
 3. **Isolated Shadow DOM**:
    - All extension UI overlays injected into YouTube pages must live inside `#yt-session-limiter-host` under a closed Shadow DOM (`attachShadow({ mode: 'closed' })`).
    - Keep overlay styles self-contained inside `getOverlayStyles()`. Never inject unscoped global CSS into YouTube's DOM.
 
-4. **Engagement Rule (FR-2.1 / FR-2.2)**:
+4. **Engagement & Inactivity Rule (FR-2.1 / FR-2.2 / FR-2.5)**:
    - The countdown decrements when:
      - Any YouTube tab is active in an open, non-minimized window (including multi-monitor and side-by-side work where another application has focus).
      - Any YouTube tab is playing audio (`tab.audible === true`).
    - The countdown pauses **only** when the user cannot be engaged in any way (no audio playing and no visible YouTube tab).
+   - If an `ACTIVE` session goes unaccessed (paused) for at least `globalCooldownDuration`, it resets to `IDLE`.
 
-5. **Cooldown & Session Modification Rules (FR-5.3 / FR-1.4)**:
-   - Users cannot reduce or decrease the cooldown duration while in `ACTIVE` or `COOLDOWN`. However, users may increase the cooldown duration at any time (which extends the active cooldown if currently in `COOLDOWN`). Full modification (increasing or decreasing) is allowed in `IDLE`.
-   - While in `ACTIVE`, users can decrease the remaining session time (e.g. from 60 minutes to 30 minutes, or to 0 for immediate cooldown). Remaining time cannot be increased while active.
+5. **Settings & Session Lockout Rules (FR-5.3 / FR-5.5 / FR-1.4)**:
+   - Cooldown duration can be increased anytime (extending an active cooldown), and decreased only in `IDLE`.
+   - `hideLongVideos` can be enabled anytime, and disabled only in `IDLE`.
+   - While in `ACTIVE`, remaining session time can be decreased (down to `0` for immediate cooldown), never increased.
+
+6. **Keep Down the Slop (UI & Copy)**:
+   - Keep UI copy minimal, direct, and utilitarian.
+   - Do **not** add explanatory notices, warning banners, marketing subtitles, redundant labels, footer fluff, or wordy feedback messages. Let disabled inputs/toggles communicate lockouts visually.
+   - Keep code comments and docs concise and factual.
 
 ---
 

@@ -121,13 +121,15 @@ describe('YouTube Session Timer - State Machine', () => {
     bg.stopCountdownTimer();
   });
 
-  it('initializes default state as IDLE with 30m cooldown', async () => {
+  it('initializes default state as IDLE with 30m cooldown and hideLongVideos enabled', async () => {
     await bg.initializeDefaults();
     const state = await bg.getStoredState();
     assert.strictEqual(state.state, 'IDLE');
     assert.strictEqual(state.remainingTime, 0);
     assert.strictEqual(state.cooldownEndTime, null);
     assert.strictEqual(state.globalCooldownDuration, 30);
+    assert.strictEqual(state.lastEngagedAt, null);
+    assert.strictEqual(state.hideLongVideos, true);
   });
 
   it('rejects starting session with zero, negative, or invalid duration', async () => {
@@ -562,5 +564,248 @@ describe('YouTube Duration Parsing Helpers', () => {
     assert.strictEqual(content.parseTimestampToSeconds('LIVE'), null);
     assert.strictEqual(content.parseTimestampToSeconds('abc'), null);
     assert.strictEqual(content.parseAriaLabelToSeconds('Random text without time'), null);
+  });
+});
+
+describe('Inactivity Reset & Video Filtering Options', () => {
+  beforeEach(async () => {
+    mockStorage = {};
+    mockAlarms = {};
+    mockBadge = { text: '', color: '' };
+    mockWindows = [{ id: 1, focused: true, state: 'normal' }];
+    mockTabs = [{ id: 101, windowId: 1, active: true, url: 'https://www.youtube.com/', audible: false }];
+    bg.stopCountdownTimer();
+  });
+
+  it('resets ACTIVE session to IDLE when unaccessed longer than cooldown duration', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToActive(15); // 900s remaining, 30m cooldown
+    bg.stopCountdownTimer();
+
+    // Simulate stopping with 60s left, 31 minutes ago
+    const thirtyOneMinsAgo = Date.now() - 31 * 60 * 1000;
+    await chrome.storage.local.set({
+      remainingTime: 60,
+      lastEngagedAt: thirtyOneMinsAgo
+    });
+
+    const didReset = await bg.checkInactivityStatus();
+    assert.strictEqual(didReset, true);
+
+    const state = await bg.getStoredState();
+    assert.strictEqual(state.state, 'IDLE');
+    assert.strictEqual(state.remainingTime, 0);
+    assert.strictEqual(state.lastEngagedAt, null);
+    assert.strictEqual(mockBadge.text, '');
+  });
+
+  it('keeps ACTIVE session when unaccessed duration is less than cooldown duration', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToActive(15);
+    bg.stopCountdownTimer();
+
+    // Simulate pausing 10 minutes ago with 60s left (cooldown is 30m)
+    const tenMinsAgo = Date.now() - 10 * 60 * 1000;
+    await chrome.storage.local.set({
+      remainingTime: 60,
+      lastEngagedAt: tenMinsAgo
+    });
+
+    const didReset = await bg.checkInactivityStatus();
+    assert.strictEqual(didReset, false);
+
+    const state = await bg.getStoredState();
+    assert.strictEqual(state.state, 'ACTIVE');
+    assert.strictEqual(state.remainingTime, 60);
+  });
+
+  it('resets stale ACTIVE session to IDLE on GET_STATE and inactivity alarm', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToActive(10);
+    bg.stopCountdownTimer();
+
+    await chrome.storage.local.set({
+      remainingTime: 45,
+      lastEngagedAt: Date.now() - 35 * 60 * 1000
+    });
+
+    const stateRes = await sendMessage({ type: 'GET_STATE' });
+    assert.strictEqual(stateRes.success, true);
+    assert.strictEqual(stateRes.state, 'IDLE');
+    assert.strictEqual(stateRes.remainingTime, 0);
+
+    // Also test via alarm listener
+    await bg.transitionToActive(10);
+    bg.stopCountdownTimer();
+    await chrome.storage.local.set({
+      remainingTime: 45,
+      lastEngagedAt: Date.now() - 31 * 60 * 1000
+    });
+
+    for (const listener of alarmListeners) {
+      await listener({ name: bg.INACTIVITY_ALARM_NAME });
+    }
+
+    const afterAlarm = await bg.getStoredState();
+    assert.strictEqual(afterAlarm.state, 'IDLE');
+    assert.strictEqual(afterAlarm.remainingTime, 0);
+  });
+
+  it('schedules inactivity alarm when paused and clears it when re-engaged', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToActive(10);
+
+    // Pause YouTube (inactive silent tab)
+    mockTabs = [
+      { id: 101, windowId: 1, active: false, url: 'https://www.youtube.com/', audible: false },
+      { id: 102, windowId: 1, active: true, url: 'https://example.com/', audible: false }
+    ];
+
+    await bg.onFocusOrTabChanged();
+    assert.ok(mockAlarms[bg.INACTIVITY_ALARM_NAME]);
+
+    // Re-engage YouTube
+    mockTabs = [
+      { id: 101, windowId: 1, active: true, url: 'https://www.youtube.com/', audible: false }
+    ];
+
+    await bg.onFocusOrTabChanged();
+    assert.strictEqual(mockAlarms[bg.INACTIVITY_ALARM_NAME], undefined);
+
+    bg.stopCountdownTimer();
+  });
+
+  it('allows toggling hideLongVideos in IDLE, allows enabling anytime, and rejects disabling in ACTIVE or COOLDOWN', async () => {
+    await bg.initializeDefaults();
+
+    // Disable in IDLE -> allowed
+    const resIdleOff = await sendMessage({ type: 'SET_HIDE_LONG_VIDEOS', enabled: false });
+    assert.strictEqual(resIdleOff.success, true);
+    assert.strictEqual(resIdleOff.hideLongVideos, false);
+
+    // Start ACTIVE session while hideLongVideos is false
+    await bg.transitionToActive(10);
+    bg.stopCountdownTimer();
+
+    // Enable while ACTIVE -> allowed
+    const resActiveOn = await sendMessage({ type: 'SET_HIDE_LONG_VIDEOS', enabled: true });
+    assert.strictEqual(resActiveOn.success, true);
+    assert.strictEqual(resActiveOn.hideLongVideos, true);
+
+    // Disable while ACTIVE -> rejected
+    const resActiveOff = await sendMessage({ type: 'SET_HIDE_LONG_VIDEOS', enabled: false });
+    assert.strictEqual(resActiveOff.success, false);
+    assert.match(resActiveOff.error, /Cannot disable video hiding while session is ACTIVE/);
+
+    // Transition to COOLDOWN -> disabling still rejected
+    await bg.transitionToCooldown();
+    const resCooldownOff = await sendMessage({ type: 'SET_HIDE_LONG_VIDEOS', enabled: false });
+    assert.strictEqual(resCooldownOff.success, false);
+    assert.match(resCooldownOff.error, /Cannot disable video hiding while session is COOLDOWN/);
+
+    // Verify GET_STATE includes hideLongVideos
+    const getRes = await sendMessage({ type: 'GET_STATE' });
+    assert.strictEqual(getRes.hideLongVideos, true);
+  });
+});
+
+describe('Content Script Page Scoping & Video Filtering Toggle', () => {
+  const content = require('../content.js');
+
+  function makeMockCard({ durationText = '10:00', isLive = false, inWatchNext = false } = {}) {
+    const attrs = {};
+    const badge = { textContent: isLive ? 'LIVE' : durationText };
+    const card = {
+      tagName: 'YTD-RICH-ITEM-RENDERER',
+      style: { display: '' },
+      setAttribute: (k, v) => { attrs[k] = v; },
+      getAttribute: (k) => attrs[k] ?? null,
+      removeAttribute: (k) => { delete attrs[k]; },
+      querySelector: () => null,
+      querySelectorAll: () => [badge],
+      closest: (selector) => (inWatchNext && selector.includes('#related') ? {} : null)
+    };
+    return card;
+  }
+
+  it('identifies filterable pages correctly', () => {
+    assert.strictEqual(content.isFilterablePage('/'), true);
+    assert.strictEqual(content.isFilterablePage(''), true);
+    assert.strictEqual(content.isFilterablePage('/watch'), true);
+
+    assert.strictEqual(content.isFilterablePage('/results'), false);
+    assert.strictEqual(content.isFilterablePage('/@SomeChannel'), false);
+    assert.strictEqual(content.isFilterablePage('/channel/UC12345'), false);
+    assert.strictEqual(content.isFilterablePage('/feed/subscriptions'), false);
+    assert.strictEqual(content.isFilterablePage('/playlist'), false);
+    assert.strictEqual(content.isFilterablePage('/shorts/xyz'), false);
+  });
+
+  it('scopes card filtering to Home page and Watch Next sidebar only', () => {
+    const homeCard = makeMockCard({ inWatchNext: false });
+    const sidebarCard = makeMockCard({ inWatchNext: true });
+    const nonSidebarWatchCard = makeMockCard({ inWatchNext: false });
+
+    assert.strictEqual(content.shouldFilterCardOnPage(homeCard, '/'), true);
+    assert.strictEqual(content.shouldFilterCardOnPage(sidebarCard, '/watch'), true);
+    assert.strictEqual(content.shouldFilterCardOnPage(nonSidebarWatchCard, '/watch'), false);
+    assert.strictEqual(content.shouldFilterCardOnPage(homeCard, '/results'), false);
+    assert.strictEqual(content.shouldFilterCardOnPage(homeCard, '/@creator'), false);
+    assert.strictEqual(content.shouldFilterCardOnPage(homeCard, '/feed/subscriptions'), false);
+  });
+
+  it('filters Home and Watch Next sidebar when enabled, unhides everything when disabled or on other pages', () => {
+    const originalQuerySelectorAll = global.document.querySelectorAll;
+    const originalPathname = global.window.location.pathname;
+
+    try {
+      const shortCard = makeMockCard({ durationText: '3:00', inWatchNext: true });
+      const longCard = makeMockCard({ durationText: '15:00', inWatchNext: true });
+      const liveCard = makeMockCard({ isLive: true, inWatchNext: true });
+      const outsideSidebarCard = makeMockCard({ durationText: '20:00', inWatchNext: false });
+      const allCards = [shortCard, longCard, liveCard, outsideSidebarCard];
+
+      global.document.querySelectorAll = (selector) => {
+        if (selector === '[data-yt-limiter-hidden="true"]') {
+          return allCards.filter((c) => c.getAttribute('data-yt-limiter-hidden') === 'true');
+        }
+        return allCards;
+      };
+
+      // 1. On Home page with hideLongVideos = true and 300s remaining
+      global.window.location.pathname = '/';
+      content.applyState({ state: 'ACTIVE', remainingTime: 300, hideLongVideos: true });
+      assert.strictEqual(shortCard.style.display, '');
+      assert.strictEqual(longCard.style.display, 'none');
+      assert.strictEqual(liveCard.style.display, 'none');
+      assert.strictEqual(outsideSidebarCard.style.display, 'none');
+
+      // 2. On Search page (/results) -> nothing should remain hidden
+      global.window.location.pathname = '/results';
+      content.filterAllCards(300);
+      assert.strictEqual(longCard.style.display, '');
+      assert.strictEqual(liveCard.style.display, '');
+      assert.strictEqual(outsideSidebarCard.style.display, '');
+
+      // 3. On Watch page (/watch) -> only Watch Next sidebar cards filtered
+      global.window.location.pathname = '/watch';
+      content.filterAllCards(300);
+      assert.strictEqual(shortCard.style.display, '');
+      assert.strictEqual(longCard.style.display, 'none');
+      assert.strictEqual(liveCard.style.display, 'none');
+      assert.strictEqual(outsideSidebarCard.style.display, '');
+
+      // 4. With hideLongVideos = false on Home page -> nothing hidden (including live/non-standard)
+      global.window.location.pathname = '/';
+      content.applyState({ state: 'ACTIVE', remainingTime: 300, hideLongVideos: false });
+      assert.strictEqual(shortCard.style.display, '');
+      assert.strictEqual(longCard.style.display, '');
+      assert.strictEqual(liveCard.style.display, '');
+      assert.strictEqual(outsideSidebarCard.style.display, '');
+    } finally {
+      content.stopFeedObserver();
+      global.document.querySelectorAll = originalQuerySelectorAll;
+      global.window.location.pathname = originalPathname;
+    }
   });
 });
