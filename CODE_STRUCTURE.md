@@ -61,6 +61,7 @@ This document describes the architectural layout, modules, data flows, and inter
 - **Background**: Service worker registered at `background.js`.
 - **Content Scripts**: Injected at `*://*.youtube.com/*` with `run_at: "document_start"`.
 - **Options UI**: Registered at `options.html` (`open_in_tab: true`).
+- **Action Popup**: Registered at `popup.html` (`action.default_popup`).
 
 ---
 
@@ -91,7 +92,7 @@ The central orchestrator and single source of truth for session time and state.
 - `chrome.windows.onFocusChanged`, `chrome.tabs.onActivated`, `chrome.tabs.onUpdated`, `chrome.tabs.onRemoved`: Runs `onFocusOrTabChanged()` to check inactivity, manage `INACTIVITY_ALARM_NAME`, and update badge engagement status.
 - `chrome.alarms.onAlarm`: Handles `COOLDOWN_ALARM_NAME` and `INACTIVITY_ALARM_NAME`.
 - `chrome.runtime.onConnect`: Accepts keepalive port (`yt_active_keepalive`) from active YouTube tabs and runs `onFocusOrTabChanged()` on disconnect.
-- `chrome.runtime.onMessage`: Handles `GET_STATE`, `START_SESSION`, `SET_COOLDOWN_DURATION`, `SET_HIDE_LONG_VIDEOS`, and `DECREASE_REMAINING_TIME`.
+- `chrome.runtime.onMessage`: Handles `GET_STATE`, `START_SESSION`, `SET_COOLDOWN_DURATION`, `SET_HIDE_LONG_VIDEOS`, `DECREASE_REMAINING_TIME`, and `END_SESSION`.
 
 ---
 
@@ -131,7 +132,15 @@ Minimal dark-mode configuration interface.
 
 ---
 
-### 5. `tests/state_machine.test.js`
+### 5. `popup.html`, `popup.js`, `popup.css`
+Minimal dark-mode toolbar dropdown popup with vertically stacked controls.
+- **Status & Timer Display**: Shows current state (`IDLE`, `ACTIVE`, `COOLDOWN`) above formatted remaining time (`--` in `IDLE`, session time in `ACTIVE`, cooldown time in `COOLDOWN`), synced via `GET_STATE` every second and `chrome.storage.onChanged`.
+- **End Session Button**: Shown only when `state === 'ACTIVE'`; sends `END_SESSION` to immediately enter `COOLDOWN`.
+- **Options Button**: Opens `options.html` via `chrome.runtime.openOptionsPage()`.
+
+---
+
+### 6. `tests/state_machine.test.js`
 Unit tests executed using Node.js's built-in test runner (`node --test`).
 - **Mock Environment**: Emulates `chrome.storage`, `chrome.alarms`, `chrome.runtime`, `chrome.action`, `chrome.windows`, and `chrome.tabs`.
 - **Test Suites**:
@@ -164,4 +173,5 @@ Unit tests executed using Node.js's built-in test runner (`node --test`).
 | `SET_COOLDOWN_DURATION` | Options Page | Background | `{ durationMinutes }` | `{ success: true, globalCooldownDuration }` or `{ success: false, error }` |
 | `SET_HIDE_LONG_VIDEOS` | Options Page | Background | `{ enabled }` | `{ success: true, hideLongVideos }` or `{ success: false, error }` |
 | `DECREASE_REMAINING_TIME` | Options Page | Background | `{ durationMinutes }` | `{ success: true, remainingTime, state }` or `{ success: false, error }` |
+| `END_SESSION` | Toolbar Popup | Background | `{}` | `{ success: true, state: 'COOLDOWN', cooldownEndTime }` or `{ success: false, error }` |
 | `STATE_CHANGED` | Background | Content Tabs | `{ state, data }` | Broadcast notification to open tabs. |

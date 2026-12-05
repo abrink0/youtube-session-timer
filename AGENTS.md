@@ -14,6 +14,9 @@ youtube-session-timer/
 ├── options.html             # Extension configuration page UI
 ├── options.js               # Options page logic & lockout handling
 ├── options.css              # Options page dark-mode styling
+├── popup.html               # Toolbar action dropdown popup UI
+├── popup.js                 # Toolbar popup live status & end-session logic
+├── popup.css                # Toolbar popup dark-mode styling
 ├── package.json             # NPM package definition & test runner scripts
 ├── tests/
 │   └── state_machine.test.js # Automated unit tests (Node.js built-in test runner)

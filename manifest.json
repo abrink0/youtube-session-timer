@@ -31,7 +31,8 @@
     "open_in_tab": true
   },
   "action": {
-    "default_title": "YouTube Session Timer"
+    "default_title": "YouTube Session Timer",
+    "default_popup": "popup.html"
   },
   "browser_specific_settings": {
     "gecko": {

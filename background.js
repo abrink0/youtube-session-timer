@@ -7,11 +7,14 @@
 const DEFAULT_GLOBAL_COOLDOWN_MINUTES = 30;
 const DEFAULT_HIDE_LONG_VIDEOS = true;
 const COOLDOWN_ALARM_NAME = 'cooldown_expiry_alarm';
+const COOLDOWN_BADGE_ALARM_NAME = 'cooldown_badge_tick_alarm';
 const INACTIVITY_ALARM_NAME = 'inactivity_reset_alarm';
 
 // In-memory ticker interval reference & alarm schedule cache
 let activeTimerInterval = null;
+let cooldownBadgeInterval = null;
 let scheduledInactivityAlarmWhen = null;
+let scheduledCooldownBadgeAlarmWhen = null;
 
 /**
  * Get current state object from storage.
@@ -263,11 +266,131 @@ async function checkCooldownStatus() {
 }
 
 /**
+ * Stop the in-memory cooldown badge ticker.
+ */
+function stopCooldownBadgeTimer() {
+  if (cooldownBadgeInterval !== null) {
+    clearInterval(cooldownBadgeInterval);
+    cooldownBadgeInterval = null;
+  }
+}
+
+/**
+ * Clear cooldown badge ticker and scheduled badge alarm.
+ */
+async function clearCooldownBadgeUpdates() {
+  stopCooldownBadgeTimer();
+  scheduledCooldownBadgeAlarmWhen = null;
+  if (chrome.alarms && chrome.alarms.clear) {
+    await chrome.alarms.clear(COOLDOWN_BADGE_ALARM_NAME);
+  }
+}
+
+/**
+ * Compute the next wall-clock timestamp when the cooldown badge should update.
+ */
+function getNextCooldownBadgeAlarmTime(cooldownEndTime, now = Date.now()) {
+  if (typeof cooldownEndTime !== 'number' || cooldownEndTime <= now) {
+    return null;
+  }
+
+  const remainingMs = cooldownEndTime - now;
+  const remainingSec = Math.ceil(remainingMs / 1000);
+
+  if (remainingSec > 60) {
+    const currentMins = Math.ceil(remainingSec / 60);
+    // Fire 50ms after crossing below currentMins - 1 minutes so Math.ceil drops cleanly
+    const nextDrop = cooldownEndTime - (currentMins - 1) * 60 * 1000 + 50;
+    return Math.min(cooldownEndTime, Math.max(nextDrop, now + 30 * 1000));
+  }
+
+  // Within final minute: schedule a safety wakeup around 30s left if > 35s remain
+  if (remainingMs > 35 * 1000) {
+    return cooldownEndTime - 29 * 1000 - 950;
+  }
+
+  return null;
+}
+
+/**
+ * Schedule the next cooldown badge alarm if needed.
+ */
+async function ensureCooldownBadgeAlarm(stateData) {
+  const current = stateData || await getStoredState();
+  if (current.state !== 'COOLDOWN' || typeof current.cooldownEndTime !== 'number') {
+    await clearCooldownBadgeUpdates();
+    return;
+  }
+
+  const targetWhen = getNextCooldownBadgeAlarmTime(current.cooldownEndTime);
+  if (targetWhen === null) {
+    if (scheduledCooldownBadgeAlarmWhen !== null) {
+      scheduledCooldownBadgeAlarmWhen = null;
+      if (chrome.alarms && chrome.alarms.clear) {
+        await chrome.alarms.clear(COOLDOWN_BADGE_ALARM_NAME);
+      }
+    }
+    return;
+  }
+
+  if (scheduledCooldownBadgeAlarmWhen === targetWhen) {
+    return;
+  }
+
+  scheduledCooldownBadgeAlarmWhen = targetWhen;
+  if (chrome.alarms && chrome.alarms.create) {
+    await chrome.alarms.create(COOLDOWN_BADGE_ALARM_NAME, { when: targetWhen });
+  }
+}
+
+/**
+ * Start a 1-second ticker while awake during COOLDOWN so the badge decrements smoothly.
+ */
+function startCooldownBadgeTimer() {
+  if (cooldownBadgeInterval !== null) {
+    return;
+  }
+
+  cooldownBadgeInterval = setInterval(async () => {
+    if (await checkCooldownStatus()) {
+      return;
+    }
+
+    const current = await getStoredState();
+    if (current.state !== 'COOLDOWN') {
+      await clearCooldownBadgeUpdates();
+      return;
+    }
+
+    await updateBadge(current);
+    await ensureCooldownBadgeAlarm(current);
+  }, 1000);
+
+  if (cooldownBadgeInterval && typeof cooldownBadgeInterval.unref === 'function') {
+    cooldownBadgeInterval.unref();
+  }
+}
+
+/**
+ * Ensure both the in-memory ticker and alarm wakeup are active during COOLDOWN.
+ */
+async function ensureCooldownBadgeUpdates(stateData) {
+  const current = stateData || await getStoredState();
+  if (current.state !== 'COOLDOWN') {
+    await clearCooldownBadgeUpdates();
+    return;
+  }
+  await ensureCooldownBadgeAlarm(current);
+  startCooldownBadgeTimer();
+}
+
+/**
  * Transition state machine to IDLE.
  */
 async function transitionToIdle() {
   stopCountdownTimer();
   await chrome.alarms.clear(COOLDOWN_ALARM_NAME);
+  await clearCooldownBadgeUpdates();
   await clearInactivityAlarm();
 
   const updates = {
@@ -286,6 +409,7 @@ async function transitionToIdle() {
  * Transition state machine to ACTIVE.
  */
 async function transitionToActive(durationMinutes) {
+  await clearCooldownBadgeUpdates();
   await clearInactivityAlarm();
   const durationSeconds = Math.round(durationMinutes * 60);
   const updates = {
@@ -328,6 +452,7 @@ async function transitionToCooldown() {
   });
 
   await updateBadge(updates);
+  await ensureCooldownBadgeUpdates(updates);
   notifyTabsStateChanged('COOLDOWN', updates);
 }
 
@@ -383,7 +508,9 @@ function stopCountdownTimer() {
     clearInterval(activeTimerInterval);
     activeTimerInterval = null;
   }
+  stopCooldownBadgeTimer();
   scheduledInactivityAlarmWhen = null;
+  scheduledCooldownBadgeAlarmWhen = null;
 }
 
 /**
@@ -438,6 +565,7 @@ async function setCooldownDuration(durationMinutes) {
 
   await updateBadge(updated);
   if (current.state === 'COOLDOWN') {
+    await ensureCooldownBadgeUpdates(updated);
     notifyTabsStateChanged('COOLDOWN', updated);
   }
 
@@ -552,6 +680,29 @@ async function decreaseRemainingTime(options) {
 }
 
 /**
+ * End an ACTIVE session immediately and transition to COOLDOWN.
+ */
+async function endSession() {
+  await checkCooldownStatus();
+  await checkInactivityStatus();
+  const current = await getStoredState();
+
+  if (current.state !== 'ACTIVE') {
+    return {
+      success: false,
+      error: `Cannot end session while in state: ${current.state}`
+    };
+  }
+
+  await transitionToCooldown();
+  const updated = await getStoredState();
+  return {
+    success: true,
+    ...updated
+  };
+}
+
+/**
  * Notify all open tabs about a state change.
  */
 function notifyTabsStateChanged(state, data) {
@@ -596,6 +747,9 @@ async function onFocusOrTabChanged() {
       await ensureInactivityAlarm(current);
     }
     await updateBadge(current);
+  } else if (current.state === 'COOLDOWN') {
+    await updateBadge(current);
+    await ensureCooldownBadgeUpdates(current);
   }
 }
 
@@ -639,6 +793,8 @@ chrome.runtime.onInstalled.addListener(async () => {
   const current = await getStoredState();
   if (current.state === 'ACTIVE' && current.remainingTime > 0) {
     startCountdownTimer();
+  } else if (current.state === 'COOLDOWN') {
+    await ensureCooldownBadgeUpdates(current);
   }
   await updateBadge(current);
 });
@@ -649,6 +805,8 @@ chrome.runtime.onStartup.addListener(async () => {
   const current = await getStoredState();
   if (current.state === 'ACTIVE' && current.remainingTime > 0) {
     startCountdownTimer();
+  } else if (current.state === 'COOLDOWN') {
+    await ensureCooldownBadgeUpdates(current);
   }
   await updateBadge(current);
 });
@@ -658,6 +816,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     const current = await getStoredState();
     if (current.state === 'COOLDOWN') {
       await transitionToIdle();
+    }
+  } else if (alarm.name === COOLDOWN_BADGE_ALARM_NAME) {
+    const expired = await checkCooldownStatus();
+    if (!expired) {
+      const current = await getStoredState();
+      if (current.state === 'COOLDOWN') {
+        await updateBadge(current);
+        await ensureCooldownBadgeUpdates(current);
+      } else {
+        await clearCooldownBadgeUpdates();
+      }
     }
   } else if (alarm.name === INACTIVITY_ALARM_NAME) {
     const didReset = await checkInactivityStatus();
@@ -682,6 +851,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await checkCooldownStatus();
       await checkInactivityStatus();
       const state = await getStoredState();
+      if (state.state === 'COOLDOWN') {
+        await updateBadge(state);
+        await ensureCooldownBadgeUpdates(state);
+      }
       sendResponse({ success: true, ...state });
     })();
     return true; // Keep message channel open for async response
@@ -740,6 +913,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })();
     return true;
   }
+
+  if (message.type === 'END_SESSION') {
+    (async () => {
+      const result = await endSession();
+      sendResponse(result);
+    })();
+    return true;
+  }
 });
 
 // Export helper methods for testing environments if available
@@ -748,6 +929,7 @@ if (typeof module !== 'undefined' && module.exports) {
     DEFAULT_GLOBAL_COOLDOWN_MINUTES,
     DEFAULT_HIDE_LONG_VIDEOS,
     COOLDOWN_ALARM_NAME,
+    COOLDOWN_BADGE_ALARM_NAME,
     INACTIVITY_ALARM_NAME,
     getStoredState,
     initializeDefaults,
@@ -758,6 +940,8 @@ if (typeof module !== 'undefined' && module.exports) {
     transitionToCooldown,
     startCountdownTimer,
     stopCountdownTimer,
+    getNextCooldownBadgeAlarmTime,
+    ensureCooldownBadgeUpdates,
     isYouTubeUrl,
     isYouTubeActiveAndFocused,
     isUserEngagedWithYouTube,
@@ -765,6 +949,7 @@ if (typeof module !== 'undefined' && module.exports) {
     setCooldownDuration,
     setHideLongVideos,
     decreaseRemainingTime,
+    endSession,
     onFocusOrTabChanged
   };
 }

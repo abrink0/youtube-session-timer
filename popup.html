@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YouTube Session Timer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup">
+    <div class="status-box">
+      <span class="status-label">State</span>
+      <span class="status-value" id="state-val">--</span>
+    </div>
+    <div class="status-box">
+      <span class="status-label">Remaining</span>
+      <span class="status-value" id="remaining-val">--</span>
+    </div>
+    <button type="button" id="end-session-btn" class="end-btn" hidden>End Session</button>
+    <button type="button" id="options-btn" class="options-btn">Options</button>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

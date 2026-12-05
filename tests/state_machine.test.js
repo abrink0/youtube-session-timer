@@ -809,3 +809,151 @@ describe('Content Script Page Scoping & Video Filtering Toggle', () => {
     }
   });
 });
+
+describe('Toolbar Popup & End Session Action', () => {
+  const popup = require('../popup.js');
+
+  beforeEach(async () => {
+    mockStorage = {};
+    mockAlarms = {};
+    mockBadge = { text: '', color: '' };
+    mockWindows = [{ id: 1, focused: true, state: 'normal' }];
+    mockTabs = [{ id: 101, windowId: 1, active: true, url: 'https://www.youtube.com/', audible: false }];
+    bg.stopCountdownTimer();
+  });
+
+  it('transitions from ACTIVE to COOLDOWN on END_SESSION', async () => {
+    await bg.initializeDefaults();
+    await sendMessage({ type: 'START_SESSION', durationMinutes: 25 });
+
+    const res = await sendMessage({ type: 'END_SESSION' });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.state, 'COOLDOWN');
+    assert.strictEqual(res.remainingTime, 0);
+    assert.ok(res.cooldownEndTime > Date.now());
+    assert.ok(mockAlarms[bg.COOLDOWN_ALARM_NAME]);
+  });
+
+  it('rejects END_SESSION when not in ACTIVE state', async () => {
+    await bg.initializeDefaults();
+
+    const resIdle = await sendMessage({ type: 'END_SESSION' });
+    assert.strictEqual(resIdle.success, false);
+    assert.match(resIdle.error, /Cannot end session while in state: IDLE/);
+
+    await bg.transitionToCooldown();
+    const resCooldown = await sendMessage({ type: 'END_SESSION' });
+    assert.strictEqual(resCooldown.success, false);
+    assert.match(resCooldown.error, /Cannot end session while in state: COOLDOWN/);
+  });
+
+  it('formats popup state, remaining time, and End Session button visibility per state', () => {
+    const makeElements = () => ({
+      stateVal: { textContent: '', style: {} },
+      remainingVal: { textContent: '' },
+      endSessionBtn: { hidden: true }
+    });
+
+    // IDLE: shows IDLE, --, and hides End Session button
+    const idleEls = makeElements();
+    popup.renderPopupState(idleEls, { state: 'IDLE', remainingTime: 0, cooldownEndTime: null });
+    assert.strictEqual(idleEls.stateVal.textContent, 'IDLE');
+    assert.strictEqual(idleEls.remainingVal.textContent, '--');
+    assert.strictEqual(idleEls.endSessionBtn.hidden, true);
+
+    // ACTIVE: shows ACTIVE, formatted remaining time, and shows End Session button
+    const activeEls = makeElements();
+    popup.renderPopupState(activeEls, { state: 'ACTIVE', remainingTime: 3723, cooldownEndTime: null });
+    assert.strictEqual(activeEls.stateVal.textContent, 'ACTIVE');
+    assert.strictEqual(activeEls.remainingVal.textContent, '01:02:03');
+    assert.strictEqual(activeEls.endSessionBtn.hidden, false);
+
+    // COOLDOWN: shows COOLDOWN, formatted cooldown remaining, and hides End Session button
+    const cooldownEls = makeElements();
+    const now = 1000000;
+    popup.renderPopupState(cooldownEls, { state: 'COOLDOWN', remainingTime: 0, cooldownEndTime: now + 95 * 1000 }, now);
+    assert.strictEqual(cooldownEls.stateVal.textContent, 'COOLDOWN');
+    assert.strictEqual(cooldownEls.remainingVal.textContent, '01:35');
+    assert.strictEqual(cooldownEls.endSessionBtn.hidden, true);
+  });
+
+  it('opens the options page and closes the popup when Options is clicked', () => {
+    const origOpenOptionsPage = chrome.runtime.openOptionsPage;
+    const origClose = global.window.close;
+    let opened = false;
+    let closed = false;
+
+    try {
+      chrome.runtime.openOptionsPage = () => { opened = true; };
+      global.window.close = () => { closed = true; };
+
+      popup.openOptions();
+      assert.strictEqual(opened, true);
+      assert.strictEqual(closed, true);
+    } finally {
+      chrome.runtime.openOptionsPage = origOpenOptionsPage;
+      global.window.close = origClose;
+    }
+  });
+});
+
+describe('Cooldown Badge Countdown Updates', () => {
+  beforeEach(async () => {
+    mockStorage = {};
+    mockAlarms = {};
+    mockBadge = { text: '', color: '' };
+    mockWindows = [{ id: 1, focused: true, state: 'normal' }];
+    mockTabs = [{ id: 101, windowId: 1, active: true, url: 'https://www.youtube.com/', audible: false }];
+    bg.stopCountdownTimer();
+  });
+
+  it('schedules COOLDOWN_BADGE_ALARM_NAME during COOLDOWN and clears it on IDLE/ACTIVE', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToCooldown();
+
+    assert.ok(mockAlarms[bg.COOLDOWN_ALARM_NAME]);
+    assert.ok(mockAlarms[bg.COOLDOWN_BADGE_ALARM_NAME]);
+    assert.strictEqual(mockBadge.text, '30m');
+    assert.strictEqual(mockBadge.color, '#ef4444');
+
+    await bg.transitionToIdle();
+    assert.strictEqual(mockAlarms[bg.COOLDOWN_BADGE_ALARM_NAME], undefined);
+    assert.strictEqual(mockBadge.text, '');
+  });
+
+  it('updates cooldown badge text when COOLDOWN_BADGE_ALARM_NAME fires and ticks down seconds', async () => {
+    await bg.initializeDefaults();
+    await bg.transitionToCooldown();
+    assert.strictEqual(mockBadge.text, '30m');
+
+    // Simulate 10 minutes remaining in cooldown -> alarm wakes SW and updates badge to 10m
+    await chrome.storage.local.set({ cooldownEndTime: Date.now() + 10 * 60 * 1000 - 100 });
+    for (const listener of alarmListeners) {
+      await listener({ name: bg.COOLDOWN_BADGE_ALARM_NAME });
+    }
+    assert.strictEqual(mockBadge.text, '10m');
+    assert.strictEqual(mockBadge.color, '#ef4444');
+
+    // Simulate < 60s remaining -> 1s ticker decrements seconds on the badge
+    await chrome.storage.local.set({ cooldownEndTime: Date.now() + 5200 });
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assert.match(mockBadge.text, /^[45]s$/);
+
+    bg.stopCountdownTimer();
+  });
+
+  it('computes next cooldown badge alarm time at minute drops and final minute', () => {
+    const now = 1_000_000;
+    const end30m = now + 30 * 60 * 1000;
+    // Should schedule 50ms past the 29m boundary (60.05s from now)
+    assert.strictEqual(bg.getNextCooldownBadgeAlarmTime(end30m, now), now + 60 * 1000 + 50);
+
+    // Within final minute (>35s left): should schedule safety wakeup around 30s left
+    const end50s = now + 50 * 1000;
+    assert.strictEqual(bg.getNextCooldownBadgeAlarmTime(end50s, now), end50s - 29 * 1000 - 950);
+
+    // Final <= 35s: no extra badge alarm needed (COOLDOWN_ALARM_NAME handles expiry)
+    const end25s = now + 25 * 1000;
+    assert.strictEqual(bg.getNextCooldownBadgeAlarmTime(end25s, now), null);
+  });
+});
